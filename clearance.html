@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- No network at all: this page can't send anything anywhere. Its key never leaves the phone. -->
+<!-- connect-src stays 'none': no fetch, no form, no image, nothing leaves (Summit 7435393594). The manifest only
+     lets an Android phone open the icon as its own app; it is read from this same address. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; manifest-src 'self'; connect-src 'none'; form-action 'none'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="manifest" href="manifest.json">
+<title>Street Ball clearance</title>
+<!--
+Street Ball clearance signer (build 1, the farm lock: docs/map/farm-lock.md, docs/farm-lock-phone.md).
+
+One signing key (Ed25519), made on the phone the first time the page opens, kept in the phone browser's own storage
+as a key that can't be read out, only used. The page signs exactly the text pasted into it, and only text in the
+clearance shape, which names one plan post and that plan's hash, so a signature can't be reused for another build.
+
+Setup also makes a recovery key, shown once as 16 groups of 4 letters/digits to write on paper and keep offline.
+Its public half is pinned too, so if the phone is lost the paper copy can still sign (on any phone, in this page).
+-->
+<style>
+  :root { color-scheme: light dark; --b: #2f6fdf; }
+  body { font: 18px/1.45 -apple-system, system-ui, sans-serif; margin: 0 auto; max-width: 34rem; padding: 1rem; }
+  h1 { font-size: 1.3rem; margin: .2rem 0 1rem; }
+  button { font: inherit; width: 100%; padding: .9rem; margin: .5rem 0; border: 0; border-radius: .7rem;
+           background: var(--b); color: #fff; }
+  button.plain { background: transparent; color: var(--b); border: 1px solid var(--b); }
+  textarea { font: 15px ui-monospace, monospace; width: 100%; box-sizing: border-box; min-height: 8rem;
+             padding: .6rem; border-radius: .5rem; }
+  .box { border: 1px solid #8884; border-radius: .7rem; padding: .8rem; margin: .8rem 0; }
+  .words { font: 20px ui-monospace, monospace; letter-spacing: .05em; word-spacing: .4em; }
+  .ok { color: #1a8a3a; } .bad { color: #c0392b; }
+  .hide { display: none; }
+  small { opacity: .75; }
+</style>
+</head>
+<body>
+<h1>Street Ball clearance</h1>
+
+<div id="setup" class="hide">
+  <p>First time on this phone. Tap once to make your signing key. It stays on this phone.</p>
+  <button id="make">Make my key</button>
+</div>
+
+<div id="recovery" class="hide">
+  <div class="box">
+    <p><b>Write these on paper now.</b> They are your spare key, in case this phone is lost. Keep the paper at home,
+      not in the phone or a photo. They are shown only once.</p>
+    <p class="words" id="words"></p>
+  </div>
+  <div class="box">
+    <p>Then send this line back (copy, paste into the setup issue on GitHub). It is the public half, safe to share:</p>
+    <textarea id="pubs" readonly></textarea>
+    <button id="copypubs" class="plain">Copy</button>
+  </div>
+  <button id="wrote">I wrote them down</button>
+</div>
+
+<div id="sign" class="hide">
+  <p>1. Copy the clearance text from GitHub. 2. Paste it here. 3. Read it. 4. Tap Sign.</p>
+  <textarea id="text" placeholder="Paste the clearance text here"></textarea>
+  <button id="paste" class="plain">Paste</button>
+  <p id="what"></p>
+  <button id="go">Sign</button>
+  <div id="out" class="box hide">
+    <p>Copy this and paste it as your reply on GitHub:</p>
+    <textarea id="sig" readonly></textarea>
+    <button id="copysig" class="plain">Copy</button>
+  </div>
+  <details class="box"><summary>Lost phone? Use the paper key</summary>
+    <p><small>Type the 16 groups from your paper. Nothing is saved. Using the paper key uses it up: it clears this
+      one build, the farm tells you it was used, and a new setup makes a new phone key and a new paper key.</small></p>
+    <textarea id="paper" placeholder="ABCD EFGH ..."></textarea>
+    <button id="gopaper" class="plain">Sign with the paper key</button>
+  </details>
+  <p><small id="me"></small></p>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const show = (id) => ["setup", "recovery", "sign"].forEach((x) => $(x).classList.toggle("hide", x !== id));
+const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+const unhex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
+const b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b)));
+// The spare key on paper: its 32-byte seed in 16 groups of 4 hex letters/digits (0-9, A-F: no letters to confuse).
+const PKCS8_HEAD = unhex("302e020100300506032b657004220420");  // fixed prefix of an Ed25519 private key file
+
+// The only text this page signs (the guard builds the same text itself and checks the signature over it).
+// v2 (Summit 7435393594): every post he read, the plan and each revision, by id with its own hash, in order.
+const SHAPE = /^streetball clearance v2\nbuild: [A-Za-z0-9._-]+\n(post \d+ sha256: [0-9a-f]{64}\n)+$/;
+// The key lives in the home-screen icon's own storage, which an iPhone keeps apart from Safari tabs (7435393594):
+// so the key is made, and used, only from the icon. (localhost: the farm's own tests.)
+const ICON = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches
+  || location.hostname === "localhost";
+
+function db() {
+  return new Promise((ok, no) => {
+    const r = indexedDB.open("streetball-clearance", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("keys");
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+}
+async function get(k) {
+  const d = await db();
+  return new Promise((ok, no) => { const r = d.transaction("keys").objectStore("keys").get(k);
+    r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+}
+async function put(k, v) {
+  const d = await db();
+  return new Promise((ok, no) => { const t = d.transaction("keys", "readwrite"); t.objectStore("keys").put(v, k);
+    t.oncomplete = () => ok(); t.onerror = () => no(t.error); });
+}
+async function pubHex(key) { return hex(await crypto.subtle.exportKey("raw", key)); }
+
+async function make() {
+  // The phone key: made here, kept as "not extractable", so no page or app can read it out, only ask it to sign.
+  const phone = await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign", "verify"]);
+  // The paper key: exported once to show as words, then forgotten by the page.
+  const spare = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+  const seed = new Uint8Array(await crypto.subtle.exportKey("pkcs8", spare.privateKey)).slice(16);
+  await put("phone", phone);
+  const p = await pubHex(phone.publicKey), s = await pubHex(spare.publicKey);
+  await put("pub", p);
+  $("words").textContent = hex(seed).toUpperCase().match(/..../g).join(" ");
+  $("pubs").value = `streetball keys v1\nphone: ${p}\npaper: ${s}`;
+  show("recovery");
+}
+
+function checkText() {
+  const t = $("text").value.replace(/\r\n?/g, "\n").trim() + "\n";
+  if (!$("text").value.trim()) { $("what").textContent = ""; return null; }
+  if (!SHAPE.test(t)) { $("what").innerHTML = '<span class="bad">This is not clearance text. Nothing to sign.</span>';
+    return null; }
+  const build = t.match(/build: (.*)\n/)[1];
+  const ids = [...t.matchAll(/^post (\d+) sha256:/gm)].map((m) => m[1]);
+  $("what").innerHTML = `<span class="ok">You are clearing build <b>${build}</b>, after reading these
+    ${ids.length} post(s), in this order:</span><ol>${ids.map((i) => `<li><b>${i}</b></li>`).join("")}</ol>
+    <small>If any post you read is missing, or one is listed you didn't read, don't sign.</small>`;
+  return t;
+}
+
+async function signWith(key) {
+  const t = checkText();
+  if (!t) return;
+  const sig = await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(t));
+  $("sig").value = `streetball signature v2: ${b64(sig)}`;
+  $("out").classList.remove("hide");
+}
+
+async function paperKey() {
+  const h = $("paper").value.replace(/[^0-9a-fA-F]/g, "");
+  if (h.length !== 64) { $("what").innerHTML = '<span class="bad">The paper key is 16 groups of 4.</span>'; return; }
+  const pk = new Uint8Array([...PKCS8_HEAD, ...unhex(h.toLowerCase())]);
+  return crypto.subtle.importKey("pkcs8", pk, { name: "Ed25519" }, false, ["sign"]);
+}
+
+async function copy(id) {
+  const el = $(id); el.select();
+  try { await navigator.clipboard.writeText(el.value); } catch (e) { document.execCommand("copy"); }
+}
+
+async function start() {
+  if (!crypto.subtle || !window.indexedDB) {
+    document.body.innerHTML = "<p class='bad'>This browser can't keep a key. Use Safari or Chrome.</p>"; return;
+  }
+  try { await crypto.subtle.generateKey({ name: "Ed25519" }, false, ["sign"]); }
+  catch (e) { document.body.innerHTML = "<p class='bad'>This browser is too old to sign. Update the phone.</p>"; return; }
+  if (!ICON) {
+    document.body.innerHTML = "<h1>Street Ball clearance</h1><p>This phone can sign. Now add this page to your home " +
+      "screen: tap <b>Share</b>, then <b>Add to Home Screen</b>. Then open it from the new icon. Your key is made " +
+      "and kept there, not in this browser tab.</p>";
+    return;
+  }
+  const k = await get("phone");
+  if (k) { $("me").textContent = "Key on this phone: " + (await get("pub")).slice(0, 8); show("sign"); }
+  else show("setup");
+}
+
+$("make").onclick = () => make().catch((e) => alert(e));
+$("wrote").onclick = () => start();
+$("copypubs").onclick = () => copy("pubs");
+$("copysig").onclick = () => copy("sig");
+$("paste").onclick = async () => { try { $("text").value = await navigator.clipboard.readText(); checkText(); }
+  catch (e) { $("text").focus(); } };
+$("text").oninput = checkText;
+$("go").onclick = async () => { const k = await get("phone"); signWith(k.privateKey).catch((e) => alert(e)); };
+$("gopaper").onclick = async () => { const k = await paperKey(); if (k) signWith(k).catch((e) => alert(e)); };
+start();
+</script>
+</body>
+</html>

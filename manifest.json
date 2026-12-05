@@ -1,0 +1,6 @@
+{
+ "name": "Street Ball clearance",
+ "short_name": "Clearance",
+ "start_url": "clearance.html",
+ "display": "standalone"
+}
