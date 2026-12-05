@@ -92,6 +92,11 @@ const PKCS8_HEAD = unhex("302e020100300506032b657004220420");  // fixed prefix o
 // The only text this page signs (the guard builds the same text itself and checks the signature over it).
 // v2 (Summit 7435393594): every post he read, the plan and each revision, by id with its own hash, in order.
 const SHAPE = /^streetball clearance v2\nbuild: [A-Za-z0-9._-]+\n(post \d+ sha256: [0-9a-f]{64}\n)+$/;
+// Source pins for the use check (build 2, streetball/usecheck.py): one source, or a whole set in one signing. Their
+// first lines differ from the clearance's, so a pin signature never serves as a clearance, or the reverse.
+const PIN = /^streetball pin v1\nsource: [a-z][a-z0-9-]*\nsha256: [0-9a-f]{64}\n$/;
+const PINS = /^streetball pins v1\nset: [a-z][a-z0-9-]*\n(source: [a-z][a-z0-9-]* sha256: [0-9a-f]{64}\n)+$/;
+const short = (h) => `${h.slice(0, 8)}\u2026${h.slice(-4)}`;
 // The key lives in the home-screen icon's own storage, which an iPhone keeps apart from Safari tabs (7435393594):
 // so the key is made, and used, only from the icon. (localhost: the farm's own tests.)
 const ICON = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches
@@ -134,6 +139,15 @@ async function make() {
 function checkText() {
   const t = $("text").value.replace(/\r\n?/g, "\n").trim() + "\n";
   if (!$("text").value.trim()) { $("what").textContent = ""; return null; }
+  if (PIN.test(t) || PINS.test(t)) {
+    const set = (t.match(/^set: (.*)$/m) || [])[1];
+    const rows = PIN.test(t) ? [[t.match(/^source: (.*)$/m)[1], t.match(/^sha256: (.*)$/m)[1]]]
+      : [...t.matchAll(/^source: (\S+) sha256: (\S+)$/gm)].map((m) => [m[1], m[2]]);
+    $("what").innerHTML = `<span class="ok">You are pinning ${rows.length} source(s)${set ? ` for <b>${set}</b>` : ""}:
+      </span><ul>${rows.map(([n, h]) => `<li><b>${n}</b> ${short(h)}</li>`).join("")}</ul>
+      <small>Check each name and hash against the Pin issue. If one is missing or extra, don't sign.</small>`;
+    return t;
+  }
   if (!SHAPE.test(t)) { $("what").innerHTML = '<span class="bad">This is not clearance text. Nothing to sign.</span>';
     return null; }
   const build = t.match(/build: (.*)\n/)[1];
